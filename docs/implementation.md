@@ -517,4 +517,5 @@ Plan: [plans/v0.7-local-calls.md](plans/v0.7-local-calls.md). User decisions: th
   - The refusal "listen on a socket that connect bound" is tested on a socket that a refused connect left unbound. That is the dangerous case; on a connected socket the kernel refuses `listen` anyway.
   - Smoke checks beyond the plan: the `::1` listener, the IPv4-mapped wildcard, the autobound pair, and the four calls the kernel refuses as it would for the program.
   - `docs/development.md` is unchanged, since it does not list individual checks.
-- **Not verified here:** `make live` (Cloud Run) and the amd64 CI runner.
+- **CI** (PR #23): `make lint`, `make test` and `make smoke` passed on the amd64 and arm64 runners, with 229 + 14 passed on each.
+- **Not verified here:** `make live` (Cloud Run).
