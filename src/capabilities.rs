@@ -3,18 +3,30 @@
 //! anything and refuses to run if one fails. Nothing is skipped or downgraded.
 //!
 //! The functional checks fork short-lived children; they run while sbx is
-//! still single-threaded.
+//! still single-threaded. A check that needs threads forks a child that
+//! starts them, so sbx itself never does.
 
+use crate::egress::Egress;
 use crate::landlock_layer::{self, abi_kernel, Probe};
 use crate::log::{self, errno, os_err};
 use crate::memory;
-use crate::notify::{self, Listener, Received};
-use crate::policy::{LandlockAbi, MeasureCfg, NetMode, Notify, Policy, ResolvConfMode, Violation, RESOLV_CONF};
+use crate::notify::{self, Dispatcher, Listener, Received, Stats};
+use crate::policy::{
+    BindTcp, LandlockAbi, MeasureCfg, NetMode, Notify, Policy, ResolvConfMode, SocketFamily, Violation, RESOLV_CONF,
+};
 use crate::procfs;
-use crate::seccomp_layer::{self, OnMatch, Reason, Rule, RuleTable, AUDIT_ARCH};
+use crate::seccomp_layer::{self, OnMatch, Programs, Reason, Rule, RuleTable, AUDIT_ARCH};
 use crate::supervisor;
 use seccompiler::sock_filter;
+use std::ffi::{CString, OsStr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct Check {
     pub name: &'static str,
@@ -98,6 +110,12 @@ pub fn check(p: &Policy) -> Vec<Check> {
             name: "pidfd_getfd + process_vm_readv",
             outcome: ptrace_access(p),
         });
+        if p.landlock.abi == LandlockAbi::Off {
+            v.push(Check {
+                name: "bind, listen and UNIX connect",
+                outcome: local_calls(p),
+            });
+        }
         if let Some(d) = &p.network.dns {
             v.push(Check {
                 name: "DNS proxy listen",
@@ -666,4 +684,309 @@ fn resolv_conf(d: &crate::policy::DnsCfg) -> Result<String, String> {
             crate::dns::verify_resolv_conf(d.listen.ip(), &c).map(|_| format!("{RESOLV_CONF} points at {}", d.listen))
         }
     }
+}
+
+/// The calls a policy's probe child makes after its filter is installed.
+const PROBE_CALLS: [&str; 5] = ["socket", "bind", "listen", "connect", "sendto"];
+
+/// Egress mode without Landlock: sbx carries out bind, listen and UNIX
+/// connect (local.rs). A forked probe supervisor runs the policy's egress
+/// filter, as `sbx run` would, for a test child that runs as the sandbox
+/// under the policy's filter. That filter comes from the policy with
+/// `on_violation = "errno"` and none of the probe's calls in `seccomp.deny`,
+/// so that the refusals can be seen.
+fn local_calls(p: &Policy) -> Result<String, String> {
+    let mut probe = p.clone();
+    probe.seccomp.on_violation = Violation::Errno;
+    probe.seccomp.deny.retain(|n| !PROBE_CALLS.contains(&n.as_str()));
+    let programs = seccomp_layer::build(&probe)?;
+    if programs.on_match != OnMatch::Notify {
+        return Err("egress mode needs seccomp.notify = \"listener\"".into());
+    }
+    let egress = Arc::new(Egress::new(&probe)?);
+    let st = fork_check(move || probe_supervisor(&probe, programs, egress))?;
+    if !(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0) {
+        return Err(format!("the probe's supervisor ended with wait status {st:#x}"));
+    }
+    let tcp = match p.network.bind_tcp {
+        BindTcp::Loopback => "a loopback listener and a connect to it",
+        BindTcp::Ports(_) => "no TCP bind (bind_tcp = [])",
+    };
+    let unix = if p.seccomp.socket_families.contains(&SocketFamily::Unix) {
+        "; a UNIX socket by a relative path (the file the sandbox uid's, with its umask) and an abstract name, each \
+         bound and connected; a connect to an abstract name bound outside the sandbox refused"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "sbx carried out {tcp}; refused a wildcard bind and listen() on an unbound socket{unix}"
+    ))
+}
+
+/// A directory for the probe child's socket file, the sandbox uid's.
+struct ProbeDir(PathBuf);
+
+impl ProbeDir {
+    fn new(uid: u32, gid: u32) -> Result<ProbeDir, String> {
+        let tmp = std::env::temp_dir();
+        let template = CString::new(tmp.join("sbx-probe-XXXXXX").as_os_str().as_bytes())
+            .map_err(|_| format!("{} contains a NUL byte", tmp.display()))?;
+        let mut bytes = template.into_bytes_with_nul();
+        // SAFETY: bytes is a writable NUL-terminated template.
+        if unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) }.is_null() {
+            return Err(os_err(format!("mkdtemp in {}", tmp.display())));
+        }
+        bytes.pop();
+        let dir = ProbeDir(PathBuf::from(OsStr::from_bytes(&bytes)));
+        std::os::unix::fs::chown(&dir.0, Some(uid), Some(gid))
+            .map_err(|e| format!("chown {} to {uid}:{gid}: {e}", dir.0.display()))?;
+        Ok(dir)
+    }
+}
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const PROBE_SOCKET: &str = "probe.sock";
+const PROBE_UMASK: libc::mode_t = 0o077;
+
+/// In the probe's forked supervisor: the test child, the dispatcher with
+/// the egress filter, and what sbx should have seen.
+fn probe_supervisor(p: &Policy, programs: Programs, egress: Arc<Egress>) -> Result<(), String> {
+    // The refusals the child provokes are expected, not news.
+    log::silence();
+    let (uid, gid) = (p.process.uid, p.process.gid);
+    let dir = ProbeDir::new(uid, gid)?;
+    // SAFETY: getpid has no preconditions.
+    let names = format!("sbx-probe/{}", unsafe { libc::getpid() });
+    let outside_name = format!("{names}/outside");
+    let outside = SocketAddr::from_abstract_name(outside_name.as_bytes()).map_err(|e| e.to_string())?;
+    let _outside = UnixListener::bind_addr(&outside).map_err(|e| format!("binding @{outside_name} as root: {e}"))?;
+    let mut sv = [0 as RawFd; 2];
+    // SAFETY: sv has room for two descriptors.
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            sv.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(os_err("socketpair"));
+    }
+    // SAFETY: both fds are new and owned by us.
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
+    // SAFETY: this process is still single-threaded; the child never returns.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(os_err("fork"));
+    }
+    if pid == 0 {
+        drop(ours);
+        probe_child(p, &programs, theirs.as_raw_fd(), &dir.0, &names, &outside);
+    }
+    drop(theirs);
+    let stats = Arc::new(Stats::default());
+    let result = (|| {
+        let fd = match notify::recv_fd(ours.as_raw_fd())? {
+            Received::Fd(fd) => fd,
+            Received::Text(t) => return Err(t),
+            Received::Eof => return Err("the test child exited before passing its listener".into()),
+        };
+        Dispatcher {
+            listener: Arc::new(Listener::new(fd)?),
+            table: programs.table.clone(),
+            on_violation: p.seccomp.on_violation,
+            egress: Some(egress),
+            stats: Arc::clone(&stats),
+        }
+        .spawn()?;
+        // The child's verdict: an error text, or the end of the socket when it exits.
+        let mut pfd = libc::pollfd {
+            fd: ours.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut pfd, 1, 10_000) } != 1 {
+            return Err("the test child did not finish within 10s".into());
+        }
+        match notify::recv_fd(ours.as_raw_fd())? {
+            Received::Eof => Ok(()),
+            Received::Text(t) => Err(t),
+            Received::Fd(_) => Err("the test child sent a second descriptor".into()),
+        }
+    })();
+    // SAFETY: killing our own test child (it may be blocked or already gone).
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let st = wait_child(pid)?;
+    result?;
+    if !(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0) {
+        return Err(format!("the test child ended with wait status {st:#x}"));
+    }
+    let unix = p.seccomp.socket_families.contains(&SocketFamily::Unix);
+    if unix {
+        let f = dir.0.join(PROBE_SOCKET);
+        let m = std::fs::symlink_metadata(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let mode = m.mode() & 0o777;
+        if m.uid() != uid || m.gid() != gid || mode != 0o777 & !PROBE_UMASK {
+            return Err(format!(
+                "the socket file sbx bound is {}:{} mode {mode:o}, not {uid}:{gid} mode {:o} as the program's \
+                 would be",
+                m.uid(),
+                m.gid(),
+                0o777 & !PROBE_UMASK
+            ));
+        }
+    }
+    let mut want = vec![("bind".to_string(), 1), ("listen".to_string(), 1)];
+    if unix {
+        want.insert(0, ("connect".to_string(), 1));
+        want.sort();
+    }
+    let got = stats.denials();
+    if got != want {
+        return Err(format!("sbx counted the denials {got:?}, not {want:?}"));
+    }
+    Ok(())
+}
+
+/// The probe's test child: drops to the sandbox's ids, installs the
+/// prelude and the policy filter with the listener, hands the listener over,
+/// then makes the calls. Never returns.
+fn probe_child(p: &Policy, programs: &Programs, sock: RawFd, dir: &Path, names: &str, outside: &SocketAddr) -> ! {
+    let (uid, gid) = (p.process.uid, p.process.gid);
+    // SAFETY: identity switch and prctl in the forked child only.
+    unsafe {
+        if libc::geteuid() == 0
+            && (libc::setgroups(0, std::ptr::null()) != 0
+                || libc::setresgid(gid, gid, gid) != 0
+                || libc::setresuid(uid, uid, uid) != 0)
+        {
+            report_and_exit(sock, &os_err(format!("switching to {uid}:{gid}")));
+        }
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            report_and_exit(sock, &os_err("prctl(PR_SET_NO_NEW_PRIVS)"));
+        }
+    }
+    if let Err(e) = seccomp_layer::install_prelude(&programs.prelude) {
+        report_and_exit(sock, &e);
+    }
+    let listener = match seccomp_layer::install_with_listener(&programs.main) {
+        Ok(fd) => fd,
+        Err(e) => report_and_exit(sock, &e),
+    };
+    if let Err(e) = notify::send_fd(sock, listener) {
+        report_and_exit(sock, &e);
+    }
+    // SAFETY: closing our own descriptor.
+    unsafe { libc::close(listener) };
+    match probe_calls(p, dir, names, outside) {
+        // SAFETY: terminate the child without running destructors.
+        Ok(()) => unsafe { libc::_exit(0) },
+        Err(e) => report_and_exit(sock, &e),
+    }
+}
+
+/// What the probe's test child does under the filter.
+fn probe_calls(p: &Policy, dir: &Path, names: &str, outside: &SocketAddr) -> Result<(), String> {
+    let fams = &p.seccomp.socket_families;
+    let (loopback, wildcard): (IpAddr, IpAddr) = if fams.contains(&SocketFamily::Inet) {
+        (Ipv4Addr::LOCALHOST.into(), Ipv4Addr::UNSPECIFIED.into())
+    } else {
+        (Ipv6Addr::LOCALHOST.into(), Ipv6Addr::UNSPECIFIED.into())
+    };
+    match p.network.bind_tcp {
+        BindTcp::Loopback => {
+            let l = TcpListener::bind((loopback, 0)).map_err(|e| format!("a loopback listener: {e}"))?;
+            let at = l.local_addr().map_err(|e| format!("getsockname: {e}"))?;
+            TcpStream::connect(at).map_err(|e| format!("a connect to the sandbox's own listener {at}: {e}"))?;
+            refused("a bind to the wildcard address", bind_ip(wildcard))?;
+        }
+        BindTcp::Ports(_) => refused("a bind to a loopback address with bind_tcp = []", bind_ip(loopback))?,
+    }
+    refused("listen() on an unbound TCP socket", listen_unbound(loopback))?;
+    if fams.contains(&SocketFamily::Unix) {
+        std::env::set_current_dir(dir).map_err(|e| format!("chdir {}: {e}", dir.display()))?;
+        // SAFETY: plain umask.
+        unsafe { libc::umask(PROBE_UMASK) };
+        let _l = UnixListener::bind(PROBE_SOCKET).map_err(|e| format!("a UNIX socket bound to {PROBE_SOCKET}: {e}"))?;
+        UnixStream::connect(PROBE_SOCKET).map_err(|e| format!("a connect to {PROBE_SOCKET}: {e}"))?;
+        let own = SocketAddr::from_abstract_name(format!("{names}/own").as_bytes()).map_err(|e| e.to_string())?;
+        let _o = UnixListener::bind_addr(&own).map_err(|e| format!("an abstract name, bound: {e}"))?;
+        UnixStream::connect_addr(&own).map_err(|e| format!("a connect to an abstract name the sandbox bound: {e}"))?;
+        refused(
+            "a connect to an abstract name bound outside the sandbox",
+            UnixStream::connect_addr(outside).map(|_| ()),
+        )?;
+    }
+    Ok(())
+}
+
+fn refused(what: &str, r: std::io::Result<()>) -> Result<(), String> {
+    match r {
+        Err(e) if e.raw_os_error() == Some(libc::EACCES) => Ok(()),
+        Err(e) => Err(format!("{what} failed with {e}, where sbx refuses it with EACCES")),
+        Ok(()) => Err(format!("{what} succeeded; sbx must refuse it")),
+    }
+}
+
+fn tcp_socket(ip: IpAddr) -> std::io::Result<OwnedFd> {
+    let af = if ip.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
+    // SAFETY: plain socket(2); the fd is owned below.
+    let fd = unsafe { libc::socket(af, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is new and ours.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// bind(2) a fresh TCP socket to `ip`, port 0.
+fn bind_ip(ip: IpAddr) -> std::io::Result<()> {
+    let s = tcp_socket(ip)?;
+    // SAFETY: zeroed sockaddr_storage is valid; the address is written below.
+    let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let len = match ip {
+        IpAddr::V4(v4) => {
+            // SAFETY: sockaddr_storage has room for a sockaddr_in.
+            let sin = unsafe { &mut *(&mut ss as *mut _ as *mut libc::sockaddr_in) };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_addr.s_addr = u32::from_ne_bytes(v4.octets());
+            std::mem::size_of::<libc::sockaddr_in>()
+        }
+        IpAddr::V6(v6) => {
+            // SAFETY: sockaddr_storage has room for a sockaddr_in6.
+            let sin6 = unsafe { &mut *(&mut ss as *mut _ as *mut libc::sockaddr_in6) };
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_addr.s6_addr = v6.octets();
+            std::mem::size_of::<libc::sockaddr_in6>()
+        }
+    };
+    // SAFETY: ss holds a valid address of len bytes.
+    if unsafe {
+        libc::bind(
+            s.as_raw_fd(),
+            &ss as *const _ as *const libc::sockaddr,
+            len as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// listen(2) on a fresh, unbound TCP socket.
+fn listen_unbound(ip: IpAddr) -> std::io::Result<()> {
+    let s = tcp_socket(ip)?;
+    // SAFETY: plain listen on our fd.
+    if unsafe { libc::listen(s.as_raw_fd(), 1) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }

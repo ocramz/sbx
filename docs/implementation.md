@@ -460,3 +460,62 @@ Plan: [plans/readme-split.md](plans/readme-split.md).
   - `sbx policy` accepts the four edited policies
   - `cargo fmt --check`, clippy `-D warnings` and the 112 unit tests in `rust:1.97.0-slim-bookworm`
 - **Not verified here:** the Cloud Run and gVisor recipes, which are the README's earlier commands; `make smoke`, since only comments and two error messages changed in the code.
+
+## 2026-12-08: v0.7, bind, listen and UNIX connect without Landlock (issue #22)
+
+Plan: [plans/v0.7-local-calls.md](plans/v0.7-local-calls.md). User decisions: the key is `bind_tcp = "loopback"`. Datagram `sendto`/`sendmsg` to abstract names go to the kernel, documented as a limit. Own listeners are recorded by exact address and port.
+
+- **`src/local.rs`** (new, pure): the decisions, with no IO.
+  - `Sock` (from `SO_DOMAIN`/`SO_TYPE`/`SO_PROTOCOL` of sbx's reference) and `TcpBinds { None, Loopback }`.
+  - `UnixAddr` is parsed as `unix_bind`/`unix_*_connect` do. TCP addresses are parsed as `inet_bind`/`inet6_bind` do, with `effective` for IPv4-mapped addresses.
+  - `Refusal`, whose `Display` is the logged reason. `Verdict { CarryOut, Refuse, Fail(errno) }`, and `Decision` (a verdict and the address for the log).
+  - `Own`: the cookies of sockets sbx bound, the loopback listeners, and the abstract names.
+  - The decision functions: `bind`, `listen`, `connect_unix`, `abstract_name`.
+- **`src/policy.rs`:** `BindTcp { Ports(Vec<u16>), Loopback }`, which takes a list or `"loopback"`.
+  - `"loopback"` is accepted in egress mode with `landlock.abi = "off"` only.
+  - A port list without Landlock is refused, with a hint at `"loopback"`.
+  - `[]` keeps meaning no TCP binds.
+- **`src/seccomp_layer.rs`:** `Reason::Egress(NetCall { Connect, Bind, Listen })` replaces `EgressConnect` and `BindWithoutLandlock`. Without Landlock, `bind` and `listen` notify, last in the table, so `seccomp.deny` wins.
+- **`src/egress.rs`:**
+  - `Egress::new` returns a `Result`. `Local { Landlock, CarriedOut(Carried) }` holds `TcpBinds`, the ids and `RwLock<Own>`.
+  - `handle(call, ..)` shares the pinning, `pidfd_getfd` and the single address copy.
+  - `decide` admits own listeners.
+  - `carry_out` runs the call in an `sbx-local` thread. That thread enters `AsProgram`: `unshare(CLONE_FS)`, `fchdir` to `/proc/<tid>/cwd`, the caller's umask, `setgroups(0)`, `setfsgid`/`setfsuid` (each checked), then `capset` to nothing (checked), all as raw syscalls. It records the cookie, listener or abstract name before it answers.
+- **`src/notify.rs`** routes `Reason::Egress(call)`. **`src/supervisor.rs`** shares the capget types. **`src/log.rs`** has `silence()`, and **`src/main.rs`** builds `Egress` at stage `dns`.
+- **`src/capabilities.rs`:** the probe check "bind, listen and UNIX connect", for egress policies without Landlock.
+  - It runs in a forked probe supervisor, with its log silenced, a private directory owned by the sandbox uid, and an abstract name bound as root.
+  - A test child under the policy's filter (errno, no socket calls in `deny`) checks the listener, the pairs and the refusals.
+  - The supervisor checks the socket file's owner and mode, and that the denials were counted.
+- **Policies and docs:**
+  - `policy/no-landlock.example.toml` has `bind_tcp = "loopback"` and a new header. `policy/default.toml`'s comment names both forms.
+  - `docs/egress.md` has a section "Without Landlock: bind, listen and UNIX connect", and steps 2 and 4 point at it.
+  - Also updated: the two egress rows and the scoping row of `docs/platforms.md`, the process model and the UNIX sockets limit in `docs/how-it-works.md`, `docs/configuration.md` (upgrading from v0.6, `bind_tcp`'s values), `docs/report.md` (`denials`), the README's Cloud Run recipe, and CHANGELOG v0.7.0.
+  - `Cargo.toml` is 0.7.0.
+- **Tests:**
+  - `local.rs`: 5 property tests against a kernel oracle written in the test, plus 2 unit tests.
+  - `policy.rs`: 2 new tests, and the no-Landlock refusal test updated.
+  - `egress.rs`: own listeners in `decide`, and `Egress::new` for each `(abi, bind_tcp)`.
+  - `seccomp_layer.rs`: the rules for `Egress(Bind/Listen)`, and an explicit deny winning.
+  - smoke, "without Landlock": 3 v0.6 checks that expected denials are replaced by about 35. They cover:
+    - the probe for `"loopback"` and `[]`;
+    - an HTTP server and its client, a `::1` listener, and a `multiprocessing` forkserver `Pool`;
+    - a UNIX path pair, whose file is owned by 65534 with mode 0750 under umask 027, an abstract pair and an autobound pair;
+    - calls the kernel refuses as it would the program, not counted as denials: a bind in a directory the sandbox may not write, a connect to a socket file it may not write, a missing path (`ENOENT`), and a port below `ip_unprivileged_port_start`;
+    - seven refusals and `[]`;
+    - five race tests.
+  - smoke, "report and log": 2 checks of the `denials` counts.
+  - `tests/live.py`: the no-Landlock checks expect a UNIX connect to reach the kernel, a loopback listener with an abstract pair, and a refused wildcard bind.
+- **Verified** (arm64 Mac, podman machine, kernel 6.12.7):
+  - `cargo fmt --check`.
+  - clippy `-D warnings` natively and for both musl targets, in `rust:1.97.0-slim-bookworm`.
+  - The 123 unit tests pass.
+  - `make smoke` (delegated cgroup): 229 + 14 passed.
+  - A manual run of three race scripts showed both branches taken. The address flip got 786 binds and 714 wildcard refusals. The fd swap got 535 UNIX binds, 191 wildcard refusals and no TCP socket bound. The connect flip got 771 own connects and 729 refusals, 2 of them on torn names, and the outside listener accepted nothing.
+- **Deviations from the plan:**
+  - `bind` and `connect_unix` return a `Decision` (the verdict and the address, for the log), and the own-listener check is `Own::listener`.
+  - `Sock::noun` names the socket in log lines, after a manual run logged "carrying out listen" without it.
+  - The refusal "listen on a socket that connect bound" is tested on a socket that a refused connect left unbound. That is the dangerous case; on a connected socket the kernel refuses `listen` anyway.
+  - Smoke checks beyond the plan: the `::1` listener, the IPv4-mapped wildcard, the autobound pair, and the four calls the kernel refuses as it would for the program.
+  - `docs/development.md` is unchanged, since it does not list individual checks.
+- **CI** (PR #23): `make lint`, `make test` and `make smoke` passed on the amd64 and arm64 runners, with 229 + 14 passed on each.
+- **Not verified here:** `make live` (Cloud Run).

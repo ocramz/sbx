@@ -6,6 +6,8 @@ The policy file is required (`--policy` or `SBX_POLICY_FILE`; the image sets `SB
 
 ## Upgrading
 
+**Upgrading from v0.6:** policies validate unchanged. Without Landlock, in egress mode, sbx now carries out UNIX `bind`, `listen` and `connect` (v0.6 denied them), also with `bind_tcp = []`, and refuses TCP binds with `EACCES` instead of `EPERM`. Use `bind_tcp = "loopback"` to allow loopback listeners ([Without Landlock](egress.md#without-landlock-bind-listen-and-unix-connect)). `network.bind_tcp` takes a list of TCP ports, which Landlock enforces, or `"loopback"` (any port on a loopback address), which needs `landlock.abi = "off"`; both are for egress mode only.
+
 **Upgrading from v0.5:** add `notify = "listener"` to `[seccomp]` to keep v0.5's behaviour; sbx v0.6 refuses a policy without it and says so. **From v0.4,** also add `[measure.series]` with `mode = "off"`. **From v0.3,** also add `[measure]` with `memory_sample_ms = 0` and `tmpfs = []`. **From v0.2,** also add `[cgroup]` with `mode = "off"`.
 
 ## Flags and environment variables

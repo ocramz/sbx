@@ -254,11 +254,30 @@ try:
     socket.socket(socket.AF_UNIX).connect(sys.argv[1])
 except PermissionError:
     sys.exit(13)
+except FileNotFoundError:
+    sys.exit(2)
 """
-expect(N + "AF_UNIX connect is denied", 13, ["--", PY, "-c", UNIX_CONNECT, "/nonexistent-sbx.sock"], pol=NO_LANDLOCK,
-       log="non-IP sockets is denied")
-expect(N + "bind is denied", 1, ["--", PY, "-c", "import socket; socket.socket().bind(('127.0.0.1', 0))"],
-       pol=NO_LANDLOCK, log="denied bind")
+expect(N + "a UNIX connect reaches the kernel (ENOENT for a missing path)", 2,
+       ["--", PY, "-c", UNIX_CONNECT, "/nonexistent-sbx.sock"], pol=NO_LANDLOCK, log="carrying out connect to UNIX path")
+LOOPBACK = """
+import socket
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen()
+c = socket.create_connection(s.getsockname(), timeout=5)
+a, _ = s.accept(); c.sendall(b"x"); assert a.recv(1) == b"x"
+u = socket.socket(socket.AF_UNIX); u.bind("\\0sbx-live"); u.listen()
+socket.socket(socket.AF_UNIX).connect("\\0sbx-live")
+"""
+expect(N + "a loopback listener, a connect to it, and an abstract UNIX pair", 0, ["--", PY, "-c", LOOPBACK],
+       pol=NO_LANDLOCK, log="(the sandbox's own listener)")
+WILDCARD = """
+import socket, sys
+try:
+    socket.socket().bind(("0.0.0.0", 0))
+except PermissionError:
+    sys.exit(13)
+"""
+expect(N + "a wildcard bind is refused", 13, ["--", PY, "-c", WILDCARD], pol=NO_LANDLOCK,
+       log="denied bind to 0.0.0.0:0")
 
 # Memory by kind: on Cloud Run no cgroup is delegated, so only the /proc path measures.
 MEASURED = "/tmp/sbx-live-measured.toml"

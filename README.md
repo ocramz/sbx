@@ -120,6 +120,8 @@ Cloud Run's kernels have no Landlock: the first generation is gVisor, and the se
 * Nothing the program must not read is world-readable: application code, configuration, mounted secrets.
 * Volumes with code to run are mounted read-only.
 
+In egress mode, sbx then carries out `bind`, `listen` and UNIX `connect` itself: the example's `bind_tcp = "loopback"` lets the program listen on loopback addresses and reach its own listeners (a local model server, Python's `multiprocessing`), and refuses the wildcard address ([Without Landlock](docs/egress.md#without-landlock-bind-listen-and-unix-connect)).
+
 Use jobs, or a service pinned to `--execution-environment=gen2`, and check the platform first:
 
 ```sh

@@ -369,13 +369,76 @@ pub struct EnvCfg {
 #[serde(deny_unknown_fields)]
 pub struct NetworkCfg {
     pub mode: NetMode,
-    /// TCP ports the program may bind (mode = "egress" only).
-    pub bind_tcp: Vec<u16>,
+    /// TCP binds (mode = "egress" only).
+    pub bind_tcp: BindTcp,
     /// Outbound TCP allow-list (mode = "egress" only).
     pub egress: Vec<EgressRule>,
     /// DNS proxy; required exactly when an egress rule names a domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsCfg>,
+}
+
+/// TCP binds in egress mode: a list of ports, or "loopback".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindTcp {
+    /// With Landlock, these ports on any address. `[]` allows no TCP binds,
+    /// with or without Landlock.
+    Ports(Vec<u16>),
+    /// Without Landlock: sbx binds loopback addresses for the program, on
+    /// any port (see docs/egress.md, "Without Landlock").
+    Loopback,
+}
+
+impl BindTcp {
+    /// The ports Landlock allows: none for "loopback".
+    pub fn ports(&self) -> &[u16] {
+        match self {
+            BindTcp::Ports(p) => p,
+            BindTcp::Loopback => &[],
+        }
+    }
+
+    /// `[]`: no TCP binds at all.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, BindTcp::Ports(p) if p.is_empty())
+    }
+}
+
+impl Serialize for BindTcp {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            BindTcp::Ports(p) => p.serialize(s),
+            BindTcp::Loopback => s.serialize_str("loopback"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BindTcp {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> de::Visitor<'de> for V {
+            type Value = BindTcp;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "a list of TCP ports or \"loopback\"")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<BindTcp, E> {
+                match v {
+                    "loopback" => Ok(BindTcp::Loopback),
+                    _ => Err(E::custom(format!(
+                        "expected a list of TCP ports or \"loopback\", got {v:?}"
+                    ))),
+                }
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<BindTcp, A::Error> {
+                let mut ports = Vec::new();
+                while let Some(p) = seq.next_element::<u16>()? {
+                    ports.push(p);
+                }
+                Ok(BindTcp::Ports(ports))
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1060,13 +1123,6 @@ impl Policy {
                 paths.join(", ")
             ));
         }
-        if self.network.mode == NetMode::Egress && !self.network.bind_tcp.is_empty() {
-            errs.push(
-                "network.bind_tcp needs Landlock, but landlock.abi = \"off\" (bind and listen are then denied \
-                 in egress mode); remove the ports"
-                    .into(),
-            );
-        }
         warn.push(format!(
             "landlock.abi = \"off\": files are protected by their permissions only, so make sure nothing \
              uid {} must not read is world-readable; sbx must start as root and no other process may run \
@@ -1312,11 +1368,25 @@ impl Policy {
         }
         if n.egress.is_empty() && n.bind_tcp.is_empty() {
             errs.push(
-                "network.mode = \"egress\" with no egress rules and no bind_tcp ports; use mode = \"none\"".into(),
+                "network.mode = \"egress\" with no egress rules and no TCP binds (bind_tcp = []); use mode = \"none\""
+                    .into(),
             );
         }
+        match (&n.bind_tcp, self.landlock.abi) {
+            (BindTcp::Loopback, LandlockAbi::V(_)) => errs.push(
+                "network.bind_tcp = \"loopback\" is for landlock.abi = \"off\", where sbx binds loopback addresses \
+                 for the program; with Landlock, list the ports"
+                    .into(),
+            ),
+            (BindTcp::Ports(p), LandlockAbi::Off) if !p.is_empty() => errs.push(
+                "network.bind_tcp lists ports, which needs Landlock, but landlock.abi = \"off\"; use \
+                 bind_tcp = \"loopback\" (sbx binds loopback addresses for the program, on any port) or []"
+                    .into(),
+            ),
+            _ => {}
+        }
         let mut seen = BTreeSet::new();
-        for &p in &n.bind_tcp {
+        for &p in n.bind_tcp.ports() {
             if p == 0 {
                 errs.push("network.bind_tcp lists port 0".into());
             }
@@ -1946,10 +2016,56 @@ access = "rw"
 
         let mut p = parse(&src).unwrap();
         p.network.mode = NetMode::Egress;
-        p.network.bind_tcp = vec![8080];
+        p.network.bind_tcp = BindTcp::Ports(vec![8080]);
         p.seccomp.socket_families = vec![SocketFamily::Unix, SocketFamily::Inet];
         let e = p.validate().unwrap_err();
-        assert!(e.iter().any(|e| e.contains("bind_tcp needs Landlock")), "{e:?}");
+        assert!(e.iter().any(|e| e.contains("use bind_tcp = \"loopback\"")), "{e:?}");
+    }
+
+    /// An egress policy with no rules, `bind_tcp` as given, on MINIMAL or
+    /// its Landlock-off form.
+    fn local_only(src: &str, bind_tcp: &str) -> String {
+        src.replacen("mode = \"none\"", "mode = \"egress\"", 1)
+            .replacen("bind_tcp = []", &format!("bind_tcp = {bind_tcp}"), 1)
+            .replacen(
+                "socket_families = [\"unix\"]",
+                "socket_families = [\"unix\", \"inet\"]",
+                1,
+            )
+    }
+
+    #[test]
+    fn bind_tcp_loopback_is_for_egress_without_landlock() {
+        let off = without_landlock(MINIMAL);
+        let p = parse(&local_only(&off, "\"loopback\"")).unwrap();
+        assert_eq!(p.network.bind_tcp, BindTcp::Loopback);
+        p.validate()
+            .expect("a loopback server and its client need no egress rule");
+        let again = parse(&toml::to_string_pretty(&p).unwrap()).unwrap();
+        assert_eq!(again.network.bind_tcp, BindTcp::Loopback);
+
+        let errs = |src: &str| parse(src).unwrap().validate().unwrap_err();
+        let e = errs(&local_only(MINIMAL, "\"loopback\""));
+        assert!(e.iter().any(|e| e.contains("is for landlock.abi = \"off\"")), "{e:?}");
+        let e = errs(&off.replacen("bind_tcp = []", "bind_tcp = \"loopback\"", 1));
+        assert!(
+            e.iter().any(|e| e.contains("only used with mode = \"egress\"")),
+            "{e:?}"
+        );
+        let e = errs(&local_only(&off, "[]"));
+        assert!(e.iter().any(|e| e.contains("no TCP binds")), "{e:?}");
+        let e = parse(&local_only(&off, "\"any\"")).unwrap_err();
+        assert!(e.contains("a list of TCP ports or \"loopback\""), "{e}");
+    }
+
+    #[test]
+    fn bind_tcp_empty_means_no_tcp_binds_with_or_without_landlock() {
+        let rule = "egress = [{ cidr = \"10.0.0.0/8\", ports = [443] }]";
+        for src in [MINIMAL.to_string(), without_landlock(MINIMAL)] {
+            let p = parse(&local_only(&src, "[]").replacen("egress = []", rule, 1)).unwrap();
+            assert!(p.network.bind_tcp.is_empty());
+            p.validate().expect("a v0.6 egress policy validates unchanged");
+        }
     }
 
     #[test]

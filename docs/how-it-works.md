@@ -47,6 +47,9 @@ container start
    │          → reset every signal disposition and the mask → execve(PROGRAM, scrubbed env)
    └─ parent ─ notification thread (with the listener): log/deny policy matches,
                decide connect() (egress)
+               connect threads: carry out a blocking connect() for the program
+               local-call threads (egress without Landlock): carry out bind, listen
+               and UNIX connect as the program would (own cwd, umask, fs ids)
                DNS proxy threads (egress with domain rules)
                main loop: forward SIGTERM/INT/HUP/QUIT/USR1/USR2, enforce the timeout
                (exit 124), sample memory by kind, reap, kill everything left on exit,
@@ -74,7 +77,7 @@ The sandbox assumes a hostile payload and a correct kernel. It narrows what the 
 * **Egress is IP-level.** A domain rule allows the addresses that name resolved to, for that rule's ports, until sbx exits. Other sites on the same addresses (CDNs, shared load balancers) are reachable too. Wildcard rules let the payload send arbitrary query names to that domain's authoritative servers (a DNS exfiltration channel).
 * **TCP only.** UDP (and QUIC) cannot leave the sandbox in egress mode. Programs whose resolver cannot use TCP (musl) need IP rules.
 * **One sandbox per container.** A second `sbx run` in the same network namespace exits 125 ([Architecture](#architecture)). The DNS proxy also binds `network.dns.listen` exclusively, and `/etc/resolv.conf` is shared by the container: while an egress sandbox runs, the rest of the container also resolves names through the sbx proxy. sbx restores the file when it exits, unless someone else changed it meanwhile (sbx then warns and leaves it), or sbx is killed with SIGKILL.
-* **UNIX sockets.** Below Landlock ABI 9, connecting to pathname UNIX sockets is restricted only by file permissions. A service outside the sandbox that listens on one could hand the sandbox an unfiltered socket, so do not expose such sockets to the sandbox's uid.
+* **UNIX sockets.** Below Landlock ABI 9, connecting to pathname UNIX sockets is restricted only by file permissions. A service outside the sandbox that listens on one could hand the sandbox an unfiltered socket, so do not expose such sockets to the sandbox's uid. Without Landlock, in egress mode, sbx refuses connects to abstract names the sandbox did not bind, but a datagram sent with `sendto`/`sendmsg` can still reach one ([Without Landlock](egress.md#without-landlock-bind-listen-and-unix-connect)).
 * **`x` is hygiene.** Landlock's `x` controls `execve`, not code loading: the payload can still run code through an allowed interpreter or by invoking `ld.so` on a file it wrote. To stop fileless execution, add `seccomp.deny = ["memfd_create", "execveat"]`.
 * **Memory** is bounded only by the container limit unless the platform delegates a cgroup ([cgroup limits](cgroup.md)); without one, a payload that exhausts it takes down the instance, supervisor included, and no report is written. Keep service concurrency at 1 for untrusted work. `limits.as_mb` is available but breaks Go, the JVM and V8. Memory sampling ([Memory by kind](report.md#memory-by-kind)) measures; it does not limit.
 

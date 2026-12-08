@@ -12,8 +12,13 @@
 #     configuration, mounted secrets;
 #   * volumes with code to run are mounted read-only.
 #
-# Without Landlock, egress mode also denies bind, listen and connect() on
-# non-IP sockets (AF_UNIX). Mode none needs no such changes.
+# Without Landlock, a racing thread could change a bind, listen or UNIX
+# connect between sbx's check and the kernel's call, so in egress mode sbx
+# carries these calls out itself: TCP binds on loopback addresses only
+# (bind_tcp = "loopback"), UNIX sockets as the program would bind and connect
+# them, and abstract names only the sandbox's own. A connect to a loopback
+# port the sandbox listens on needs no rule. See docs/egress.md, "Without
+# Landlock". Mode none needs no such changes.
 
 # Rules need Landlock. The empty list goes first: TOML puts plain keys
 # before the first table.
@@ -59,7 +64,7 @@ LANG = "C.UTF-8"
 
 [network]
 mode = "egress"
-bind_tcp = []                      # must stay empty without Landlock
+bind_tcp = "loopback"              # or [] for no TCP binds; a port list needs Landlock
 egress = [
   { domain = "api.github.com", ports = [443] },
   { domain = "*.githubusercontent.com", ports = [443] },

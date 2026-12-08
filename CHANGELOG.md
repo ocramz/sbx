@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.7.0
+
+### Added
+
+- **Local networking without Landlock** (#22). In egress mode with `landlock.abi = "off"` (Cloud Run), sbx carries out `bind`, `listen` and UNIX `connect` itself, on its own reference to the socket with its own copy of the address, instead of denying them. So a program can run a local server and its clients (an HTTP server on loopback, a model server, Python's `multiprocessing` forkserver). See [Without Landlock](docs/egress.md#without-landlock-bind-listen-and-unix-connect).
+  - **`bind_tcp = "loopback"`:** TCP binds to loopback addresses (127.0.0.0/8, `::1`), on any port. The wildcard and every other address are refused with `EACCES`. A port list still needs Landlock.
+  - **UNIX sockets, as the program:** sbx binds and connects paths in a thread that takes the caller's working directory and umask, the sandbox's filesystem ids and no capabilities. So permissions decide, and the socket file is the sandbox uid's. Abstract names the sandbox binds are recorded as its own; a connect to any other abstract name is refused.
+  - **`listen`** on UNIX sockets, and on TCP sockets that sbx bound. Any other TCP socket is refused, since `listen` could bind it to the wildcard address.
+  - **Own listeners:** a connect to a loopback address and port that a sandbox socket listens on needs no egress rule.
+  - **`sbx probe`** checks all of this with a loopback listener, a UNIX path pair, an abstract pair, and the refusals.
+  - Each refusal is logged and counted in the report's `denials` under `bind`, `listen` or `connect`.
+  - Not covered: a datagram sent with `sendto`/`sendmsg` to an abstract name goes to the kernel unchecked.
+
+### Changed
+
+- **Without Landlock, egress-mode policies with `bind_tcp = []`** now carry out UNIX `bind`, `listen` and `connect` (v0.6 denied them) and refuse TCP binds with `EACCES` instead of `EPERM`. v0.6 policies validate unchanged.
+- `policy/no-landlock.example.toml` has `bind_tcp = "loopback"`.
+
 ## v0.6.1
 
 ### Added

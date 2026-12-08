@@ -10,6 +10,7 @@ mod destination;
 mod dns;
 mod egress;
 mod landlock_layer;
+mod local;
 mod log;
 mod memory;
 mod net;
@@ -323,7 +324,7 @@ fn run(ov: Overrides, cmd: Vec<OsString>, out: &Outputs) -> Result<Ran, SetupErr
     // Puts /etc/resolv.conf back when run() returns, after the sandbox is gone.
     let mut _resolv_conf = None;
     if p.network.mode == NetMode::Egress {
-        let egress = Arc::new(egress::Egress::new(&p));
+        let egress = Arc::new(egress::Egress::new(&p).at(Stage::Dns)?);
         log::info(egress.summary());
         if let Some(d) = &p.network.dns {
             _resolv_conf = dns::setup_resolv_conf(d).at(Stage::Dns)?;

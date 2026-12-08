@@ -210,7 +210,8 @@ def policy(mode="none", families=("unix",), egress=(), bind_tcp=(), dns=None, su
         "measure": measure,
         "env": {"pass": list(env_pass)},
         "env.set": {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8"},
-        "network": {"mode": mode, "bind_tcp": list(bind_tcp), "egress": list(egress)},
+        "network": {"mode": mode, "bind_tcp": bind_tcp if isinstance(bind_tcp, str) else list(bind_tcp),
+                    "egress": list(egress)},
         "seccomp": {"notify": notify, "on_violation": on_violation, "deny": list(deny), "allow": list(allow),
                     "socket_families": list(families)},
     }
@@ -638,7 +639,7 @@ c = socket.socket(socket.AF_UNIX); c.connect(p)
 os.unlink(p)
 """), pol=EGRESS)
 else:
-    print("  n/a  AF_UNIX connect still works (denied without Landlock, see below)")
+    print("  n/a  AF_UNIX connect still works (without Landlock sbx carries it out, see below)")
 
 RESOLVE = """
 import socket, sys
@@ -785,34 +786,307 @@ expect("off: refused while a process whose name is not UTF-8 runs as the sandbox
 squatter.kill()
 squatter.wait()
 
-EGRESS_OFF = policy(
-    abi="off", mode="egress", families=("unix", "inet", "inet6"), dns=DNS,
-    egress=[{"cidr": "127.0.0.1/32", "ports": [A.port]}, {"domain": "allowed.test", "ports": [C.port]}])
-rc, so, se = sbx([], pol=EGRESS_OFF, cmd="probe")
-check("off: probe: the egress policy is enforceable", rc == 0, so + se)
+class UnixServer:
+    """An abstract UNIX socket outside the sandbox that counts accepted connections."""
+
+    def __init__(self, name):
+        self.name = name
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.bind("\0" + name)
+        self.sock.listen(64)
+        self.accepted = 0
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while True:
+            c, _ = self.sock.accept()
+            self.accepted += 1
+            c.close()
+
+
+def container_address():
+    """A non-loopback IPv4 address of this host, or a documentation address."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))
+            a = s.getsockname()[0]
+        except OSError:
+            a = ""
+    return a if a and not a.startswith("127.") else "192.0.2.1"
+
+
+def refusal(code):
+    """A program running code (one line) that exits 13 on EACCES/EPERM."""
+    return f"import socket, sys\ntry:\n    {code}\nexcept PermissionError:\n    sys.exit(13)\n"
+
+
+OFF_RULES = [{"cidr": "127.0.0.1/32", "ports": [A.port, CLOSED_PORT]}, {"domain": "allowed.test", "ports": [C.port]}]
+EGRESS_OFF = policy(abi="off", mode="egress", families=("unix", "inet", "inet6"), dns=DNS, bind_tcp="loopback",
+                    egress=OFF_RULES)
+NO_BINDS_OFF = policy(abi="off", mode="egress", families=("unix", "inet", "inet6"), dns=DNS, egress=OFF_RULES)
+for label, pol in (('"loopback"', EGRESS_OFF), ("[]", NO_BINDS_OFF)):
+    rc, so, se = sbx([], pol=pol, cmd="probe")
+    check(f"off: probe: the egress policy with bind_tcp = {label} is enforceable",
+          rc == 0 and "ok       bind, listen and UNIX connect" in so, so + se)
 eo = lambda name, want, *argv, **kw: expect(name, want, py(CONNECT, *argv), pol=EGRESS_OFF, **kw)
 eo("off: allowed CIDR port connects", 0, "127.0.0.1", A.port)
-eo("off: other port is denied (EACCES)", 13, "127.0.0.1", B.port, log=f"denied connect to 127.0.0.1:{B.port}")
+eo("off: a loopback port another process listens on is denied (EACCES)", 13, "127.0.0.1", B.port,
+   log=f"denied connect to 127.0.0.1:{B.port}")
 expect("off: allowed name resolves and connects", 0, py(RESOLVE, "allowed.test", C.port), pol=EGRESS_OFF,
        out="127.0.0.2")
 expect("off: other names get NXDOMAIN", 3, py(RESOLVE, "other.test"), pol=EGRESS_OFF, log="dns: denied A other.test")
-UNIX_CONNECT = """
+
+HTTP = """
+import http.server, threading, urllib.request
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"served")
+    def log_message(self, *a):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+print(urllib.request.urlopen("http://127.0.0.1:%d/" % srv.server_address[1], timeout=10).read().decode())
+"""
+rc, so, se = expect("off: an HTTP server on loopback and its client, with no rule", 0, py(HTTP), pol=EGRESS_OFF,
+                    out="served", log="listens on 127.0.0.1:")
+check("off: ... the client reached the sandbox's own listener", "(the sandbox's own listener)" in se, se[-600:])
+try:
+    socket.create_server(("::1", 0), family=socket.AF_INET6).close()
+    HAVE_LO6 = True
+except OSError:
+    HAVE_LO6 = False
+if HAVE_LO6:
+    expect("off: a listener on ::1 and a connect to it", 0, py("""
+import socket
+s = socket.socket(socket.AF_INET6); s.bind(("::1", 0)); s.listen()
+c = socket.create_connection(("::1", s.getsockname()[1]), timeout=5)
+a, _ = s.accept(); c.sendall(b"x"); assert a.recv(1) == b"x"
+"""), pol=EGRESS_OFF)
+else:
+    print("  n/a  off: a listener on ::1 (no IPv6 loopback here)")
+FORKSERVER = f"{W}/forkserver.py"
+with open(FORKSERVER, "w") as f:
+    f.write("""
+import multiprocessing as mp
+def square(x):
+    return x * x
+if __name__ == "__main__":
+    mp.set_start_method("forkserver")
+    with mp.Pool(4) as p:
+        assert p.map(square, range(100)) == [x * x for x in range(100)]
+    print("pooled")
+""")
+os.chmod(FORKSERVER, 0o644)
+expect("off: multiprocessing with the forkserver", 0, ["--", PY, FORKSERVER], pol=EGRESS_OFF, out="pooled",
+       timeout=120)
+
+UDIR = f"{W}/unix"
+os.mkdir(UDIR, 0o755)
+os.chown(UDIR, 65534, 65534)
+UNIX_PAIR = """
+import os, socket, sys
+os.chdir(sys.argv[1]); os.umask(0o027)
+srv = socket.socket(socket.AF_UNIX); srv.bind(sys.argv[2]); srv.listen(1)
+c = socket.socket(socket.AF_UNIX); c.connect(sys.argv[2])
+a, _ = srv.accept()
+c.sendall(b"ping"); assert a.recv(4) == b"ping"
+a.sendall(b"pong"); assert c.recv(4) == b"pong"
+"""
+expect("off: a UNIX socket by a relative path, bound and connected", 0, py(UNIX_PAIR, UDIR, "pair.sock"),
+       pol=EGRESS_OFF)
+st = os.lstat(f"{UDIR}/pair.sock")
+check("off: ... the socket file is the sandbox uid's, with the program's umask",
+      (st.st_mode & 0o170000) == 0o140000 and (st.st_uid, st.st_gid) == (65534, 65534) and st.st_mode & 0o777 == 0o750,
+      f"mode {oct(st.st_mode)} owner {st.st_uid}:{st.st_gid}")
+ABSTRACT_PAIR = """
+import os, socket
+name = "\\0sbx-smoke-own-%d" % os.getpid()
+srv = socket.socket(socket.AF_UNIX); srv.bind(name); srv.listen(1)
+c = socket.socket(socket.AF_UNIX); c.connect(name)
+a, _ = srv.accept()
+c.sendall(b"ping"); assert a.recv(4) == b"ping"
+a.sendall(b"pong"); assert c.recv(4) == b"pong"
+d = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); d.bind(b"")
+e = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); e.connect(d.getsockname()); e.send(b"auto")
+assert d.recv(4) == b"auto"
+"""
+expect("off: an abstract name and an autobound one, bound and connected", 0, py(ABSTRACT_PAIR), pol=EGRESS_OFF)
+rc, so, se = expect("off: a UNIX bind where the sandbox uid may not write fails as for the program", 13,
+                    py(refusal(f"socket.socket(socket.AF_UNIX).bind({W + '/denied.sock'!r})")), pol=EGRESS_OFF)
+check("off: ... refused by the kernel, not sbx, and no file", "denied bind" not in se
+      and not os.path.lexists(f"{W}/denied.sock"), se[-600:])
+CONNECT_UNIX = """
 import socket, sys
 try:
     socket.socket(socket.AF_UNIX).connect(sys.argv[1])
 except PermissionError:
     sys.exit(13)
+except FileNotFoundError:
+    sys.exit(2)
 """
-expect("off: AF_UNIX connect is denied", 13, py(UNIX_CONNECT, "/nonexistent-sbx.sock"), pol=EGRESS_OFF,
-       log="non-IP sockets is denied")
-expect("off: bind is denied", 1, py("import socket; socket.socket().bind(('127.0.0.1', 0))"), pol=EGRESS_OFF,
-       log="denied bind")
-expect("off: listen is denied", 1, py("import socket; socket.socket().listen(1)"), pol=EGRESS_OFF, log="denied listen")
+ROOT_SOCK = f"{W}/root.sock"
+root_sock = socket.socket(socket.AF_UNIX)
+root_sock.bind(ROOT_SOCK)
+root_sock.listen(8)
+os.chmod(ROOT_SOCK, 0o755)
+rc, so, se = expect("off: a UNIX connect needs the program's write permission on the socket file", 13,
+                    py(CONNECT_UNIX, ROOT_SOCK), pol=EGRESS_OFF)
+check("off: ... refused by the kernel, not sbx", "denied connect" not in se, se[-600:])
+os.chmod(ROOT_SOCK, 0o777)
+expect("off: ... and connects once the file allows it", 0, py(CONNECT_UNIX, ROOT_SOCK), pol=EGRESS_OFF)
+root_sock.close()
+os.unlink(ROOT_SOCK)
+expect("off: a UNIX connect to a missing path gets ENOENT", 2, py(CONNECT_UNIX, "/nonexistent-sbx.sock"),
+       pol=EGRESS_OFF)
+with open("/proc/sys/net/ipv4/ip_unprivileged_port_start") as f:
+    UNPRIV = int(f.read())
+if UNPRIV > 1:
+    rc, so, se = expect("off: a loopback port below ip_unprivileged_port_start fails as for the program", 13,
+                        py(refusal("socket.socket().bind(('127.0.0.1', 1))")), pol=EGRESS_OFF)
+    check("off: ... refused by the kernel, not sbx", "denied bind" not in se, se[-600:])
+else:
+    print(f"  n/a  off: privileged loopback ports (ip_unprivileged_port_start = {UNPRIV})")
+
+OUTSIDE = UnixServer(f"sbx-smoke-outside-{os.getpid():07d}")
+CADDR = container_address()
+REFUSALS = [
+    ("a wildcard bind", "socket.socket().bind(('0.0.0.0', 0))", "denied bind to 0.0.0.0:0"),
+    (f"a bind to {CADDR}, not loopback", f"socket.socket().bind(({CADDR!r}, 0))", f"denied bind to {CADDR}:0"),
+    ("listen on an unbound socket", "socket.socket().listen()", "denied listen on a TCP socket"),
+    ("listen on a socket that a refused connect left unbound",
+     f"s = socket.socket(); assert s.connect_ex(('127.0.0.1', {CLOSED_PORT})) == 111; s.listen()",
+     "denied listen on a TCP socket"),
+    ("a connect to an abstract name bound outside the sandbox",
+     f"socket.socket(socket.AF_UNIX).connect('\\0{OUTSIDE.name}')", "did not bind this abstract name"),
+]
+if HAVE_IPV6:
+    REFUSALS += [
+        ("an IPv6 wildcard bind", "socket.socket(socket.AF_INET6).bind(('::', 0))", "denied bind to [::]:0"),
+        ("an IPv4-mapped wildcard bind", "socket.socket(socket.AF_INET6).bind(('::ffff:0.0.0.0', 0))",
+         "the wildcard address"),
+    ]
+for name, code, log in REFUSALS:
+    expect(f"off: refused: {name}", 13, py(refusal(code)), pol=EGRESS_OFF, log=log)
+check("off: ... the outside abstract listener saw nothing", OUTSIDE.accepted == 0, f"accepted {OUTSIDE.accepted}")
+expect("off: with bind_tcp = [], a loopback bind is refused", 13,
+       py(refusal("socket.socket().bind(('127.0.0.1', 0))")), pol=NO_BINDS_OFF, log="allows no TCP binds")
+expect("off: with bind_tcp = [], UNIX sockets still work", 0, py(ABSTRACT_PAIR), pol=NO_BINDS_OFF)
+
+RACE_BIND = """
+import ctypes, socket, struct, sys, threading
+libc = ctypes.CDLL(None, use_errno=True)
+def sin(ip):
+    return struct.pack("=H", socket.AF_INET) + bytes(2) + socket.inet_aton(ip) + bytes(8)
+good, bad = sin("127.0.0.1"), sin("0.0.0.0")
+buf = ctypes.create_string_buffer(good, 16)
+stop = False
+def flip():
+    while not stop:
+        ctypes.memmove(buf, bad, 16); ctypes.memmove(buf, good, 16)
+t = threading.Thread(target=flip); t.start()
+bound = off = 0
+for _ in range(1500):
+    s = socket.socket()
+    if libc.bind(s.fileno(), buf, 16) == 0:
+        bound += 1
+        off += s.getsockname()[0] != "127.0.0.1"
+    s.close()
+stop = True; t.join()
+print("bound", bound, "off loopback", off)
+sys.exit(1 if off or not bound else 0)
+"""
+expect("TOCTOU (off): flipping the address during bind", 0, ["--quiet", *py(RACE_BIND)], pol=EGRESS_OFF,
+       timeout=300, out="off loopback 0")
+RACE_BIND_FDS = """
+import ctypes, os, socket, struct, sys, threading
+libc = ctypes.CDLL(None, use_errno=True)
+un = struct.pack("=H", socket.AF_UNIX) + b"\\0sbx-race-%04d" % (os.getpid() % 10000)
+inet = struct.pack("=H", socket.AF_INET) + bytes(2) + socket.inet_aton("0.0.0.0") + bytes(8)
+assert len(un) == len(inet) == 16
+buf = ctypes.create_string_buffer(inet, 16)
+target = 200
+def flip(u, t, done):
+    while not done.is_set():
+        os.dup2(u, target); ctypes.memmove(buf, un, 16)
+        os.dup2(t, target); ctypes.memmove(buf, inet, 16)
+off = 0
+for _ in range(1500):
+    u, t = socket.socket(socket.AF_UNIX), socket.socket()
+    done = threading.Event()
+    th = threading.Thread(target=flip, args=(u.fileno(), t.fileno(), done)); th.start()
+    libc.bind(target, buf, 16)
+    done.set(); th.join()
+    off += t.getsockname() != ("0.0.0.0", 0)
+    u.close(); t.close()
+print("TCP sockets bound", off)
+sys.exit(1 if off else 0)
+"""
+expect("fd swap (off): UNIX <-> TCP during bind, abstract name <-> 0.0.0.0", 0, ["--quiet", *py(RACE_BIND_FDS)],
+       pol=EGRESS_OFF, timeout=300, out="TCP sockets bound 0")
+RACE_UNIX_CONNECT = """
+import ctypes, os, socket, struct, sys, threading
+libc = ctypes.CDLL(None, use_errno=True)
+outside = sys.argv[1].encode()
+own = b"sbx-own-" + str(os.getpid()).encode().rjust(len(outside) - 8, b"0")
+srv = socket.socket(socket.AF_UNIX); srv.bind(b"\\0" + own); srv.listen(64); srv.setblocking(False)
+def sun(name):
+    return struct.pack("=H", socket.AF_UNIX) + b"\\0" + name
+good, bad = sun(own), sun(outside)
+n = len(good)
+buf = ctypes.create_string_buffer(good, n)
+stop = False
+def flip():
+    while not stop:
+        ctypes.memmove(buf, bad, n); ctypes.memmove(buf, good, n)
+th = threading.Thread(target=flip); th.start()
+reached = 0
+for _ in range(1500):
+    s = socket.socket(socket.AF_UNIX); libc.connect(s.fileno(), buf, n); s.close()
+    try:
+        while True:
+            srv.accept()[0].close(); reached += 1
+    except BlockingIOError:
+        pass
+stop = True; th.join()
+print("reached own", reached)
+sys.exit(0 if reached else 1)
+"""
+before = OUTSIDE.accepted
+expect("TOCTOU (off): flipping an abstract name during a UNIX connect", 0,
+       ["--quiet", *py(RACE_UNIX_CONNECT, OUTSIDE.name)], pol=EGRESS_OFF, timeout=300)
+time.sleep(0.2)
+check("TOCTOU (off): the outside abstract listener saw no connection", OUTSIDE.accepted == before,
+      f"accepted {OUTSIDE.accepted - before}")
+RACE_LISTEN = """
+import socket, sys, threading
+full = socket.socket(); full.bind(("127.0.0.1", 0)); full.listen(0)
+addr = full.getsockname()
+filler = socket.create_connection(addr, timeout=5)
+def shut(s):
+    try:
+        s.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+listening = 0
+for _ in range(1500):
+    s = socket.socket(); s.setblocking(False)
+    s.connect_ex(addr)
+    t = threading.Thread(target=shut, args=(s,)); t.start()
+    try:
+        s.listen(); listening += 1
+    except OSError:
+        pass
+    t.join(); s.close()
+print("listening", listening)
+sys.exit(1 if listening else 0)
+"""
+expect("TOCTOU (off): listen while shutdown resets a connecting socket", 0, ["--quiet", *py(RACE_LISTEN)],
+       pol=EGRESS_OFF, timeout=300, out="listening 0")
 before = B.accepted
-expect("off: fd swap: AF_UNIX <-> TCP during connect", 0, ["--quiet", *py(RACE_FDS, B.port)], pol=EGRESS_OFF,
+expect("fd swap (off): AF_UNIX <-> TCP during connect", 0, ["--quiet", *py(RACE_FDS, B.port)], pol=EGRESS_OFF,
        timeout=300)
 time.sleep(0.2)
-check("off: fd swap: the denied server saw no connection", B.accepted == before, f"accepted {B.accepted - before}")
+check("fd swap (off): the denied server saw no connection", B.accepted == before, f"accepted {B.accepted - before}")
 
 # ---------------------------------------------------------------- report and log
 
@@ -855,6 +1129,16 @@ check_report("report: timeout", ["--timeout", "1", "--", "/bin/sleep", "5"],
              lambda r: r["exit_code"] == 124 and r["timed_out"] and r["killed_after_exit"] is None)
 check_report("report: denials per syscall", py("import socket\nfor _ in range(3):\n try: socket.socket()\n except OSError: pass"),
              lambda r: {"syscall": "socket", "count": 3} in r["denials"])
+LOCAL_DENIALS = ("import socket, sys\n"
+                 "for f in (lambda: socket.socket().bind(('0.0.0.0', 0)), lambda: socket.socket().listen(),\n"
+                 "          lambda: socket.socket(socket.AF_UNIX).connect('\\0' + sys.argv[1])):\n"
+                 "    try:\n        f()\n    except PermissionError:\n        pass\n")
+check_report("report: without Landlock, refused bind, listen and UNIX connect are denials",
+             py(LOCAL_DENIALS, OUTSIDE.name), pol=EGRESS_OFF,
+             cond=lambda r: all({"syscall": c, "count": 1} in r["denials"] for c in ("bind", "listen", "connect")))
+check_report("report: with bind_tcp = [], a refused loopback bind is a bind denial",
+             py(refusal("socket.socket().bind(('127.0.0.1', 0))")), pol=NO_BINDS_OFF,
+             cond=lambda r: r["denials"] == [{"syscall": "bind", "count": 1}])
 check_report("report: processes left behind are counted",
              ["--", "/bin/sh", "-c", "setsid /bin/sleep 300 >/dev/null 2>&1 & echo started"],
              lambda r: r["killed_after_exit"] == 1)

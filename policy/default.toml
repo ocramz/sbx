@@ -58,7 +58,7 @@ LANG = "C.UTF-8"
 
 [network]
 mode = "none"              # none | egress | unrestricted
-bind_tcp = []              # egress mode only
+bind_tcp = []              # egress mode only: ports, or "loopback" without Landlock
 egress = []                # egress mode only, see policy/egress.example.toml
 
 [seccomp]
