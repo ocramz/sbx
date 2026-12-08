@@ -3,8 +3,9 @@
 //! Every syscall matched by a rule in the policy filter blocks in the kernel
 //! until the dispatcher thread answers it. Deny-list matches are logged and
 //! answered with EPERM (or the process is killed); `connect` in egress mode is
-//! handed to the egress filter. The dispatcher never answers a deny-list match
-//! with SECCOMP_USER_NOTIF_FLAG_CONTINUE.
+//! handed to the egress filter, as are `bind` and `listen` in egress mode
+//! without Landlock. The dispatcher never answers a deny-list match with
+//! SECCOMP_USER_NOTIF_FLAG_CONTINUE.
 //!
 //! If the supervisor dies, the listener closes and every pending or future
 //! notification fails with ENOSYS, so the sandbox fails closed.
@@ -13,7 +14,7 @@ use crate::egress::Egress;
 use crate::log::{self, errno, os_err, raise_fatal};
 use crate::policy::Violation;
 use crate::procfs;
-use crate::seccomp_layer::{syscall_name, Reason, RuleTable};
+use crate::seccomp_layer::{syscall_name, Reason, Rule, RuleTable};
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -313,10 +314,16 @@ impl Dispatcher {
         let nr = n.data.nr as i64;
         let args = n.data.args;
         match self.table.evaluate(nr, &args) {
-            Some(rule) if rule.reason == Reason::EgressConnect => match &self.egress {
-                Some(e) => e.handle_connect(&self.listener, n, &self.stats),
+            Some(Rule {
+                reason: Reason::Egress(call),
+                ..
+            }) => match &self.egress {
+                Some(e) => e.handle(*call, &self.listener, n, &self.stats),
                 None => {
-                    log::error("BUG: connect notification without an egress filter; denying");
+                    log::error(format!(
+                        "BUG: {} notification without an egress filter; denying",
+                        syscall_name(nr)
+                    ));
                     self.listener.respond(n.id, libc::EPERM, 0)
                 }
             },

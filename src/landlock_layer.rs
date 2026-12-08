@@ -192,7 +192,7 @@ pub fn prepare(p: &Policy) -> Result<Prepared, String> {
             .map_err(|e| format!("fs rule {path}: {e}"))?;
     }
     if p.network.mode == NetMode::Egress {
-        for &port in &p.network.bind_tcp {
+        for &port in p.network.bind_tcp.ports() {
             created = created
                 .add_rule(NetPort::new(port, AccessNet::BindTcp))
                 .map_err(|e| format!("network.bind_tcp {port}: {e}"))?;
@@ -206,7 +206,7 @@ pub fn prepare(p: &Policy) -> Result<Prepared, String> {
             NetMode::None => "bind+connect denied".to_string(),
             NetMode::Egress => format!(
                 "connect denied in-sandbox (egress filter connects), bind {:?}",
-                p.network.bind_tcp
+                p.network.bind_tcp.ports()
             ),
             NetMode::Unrestricted => "unrestricted".to_string(),
         },

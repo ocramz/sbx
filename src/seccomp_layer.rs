@@ -8,7 +8,8 @@
 //!     - `seccomp.notify = "listener"`: SECCOMP_RET_USER_NOTIF, installed
 //!       with a user-notification listener, so the supervisor sees each
 //!       match. Deny-list matches are logged and refused; `connect` matches
-//!       in egress mode go to the egress filter.
+//!       in egress mode go to the egress filter, and so do `bind` and
+//!       `listen` in egress mode without Landlock.
 //!     - `seccomp.notify = "off"` (no listener, e.g. gVisor): the kernel
 //!       applies `on_violation` itself, EPERM or KILL_PROCESS, and nothing
 //!       is logged or counted.
@@ -169,9 +170,27 @@ pub enum Reason {
     SourceRouting,
     TerminalInjection,
     Personality,
-    BindWithoutLandlock,
     /// Not a denial: the egress filter decides.
-    EgressConnect,
+    Egress(NetCall),
+}
+
+/// The calls the egress filter decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetCall {
+    Connect,
+    /// Without Landlock only, as `Listen`: sbx carries them out (local.rs).
+    Bind,
+    Listen,
+}
+
+impl NetCall {
+    pub fn name(self) -> &'static str {
+        match self {
+            NetCall::Connect => "connect",
+            NetCall::Bind => "bind",
+            NetCall::Listen => "listen",
+        }
+    }
 }
 
 impl fmt::Display for Reason {
@@ -190,11 +209,7 @@ impl fmt::Display for Reason {
             Reason::SourceRouting => write!(f, "IP source routing options would change the destination"),
             Reason::TerminalInjection => write!(f, "terminal input injection (TIOCSTI/TIOCLINUX)"),
             Reason::Personality => write!(f, "personality flag outside the allowed set"),
-            Reason::BindWithoutLandlock => write!(
-                f,
-                "bind and listen are denied in egress mode without Landlock (landlock.abi = \"off\")"
-            ),
-            Reason::EgressConnect => write!(f, "egress filter"),
+            Reason::Egress(_) => write!(f, "egress filter"),
         }
     }
 }
@@ -403,13 +418,6 @@ pub fn build_table(p: &Policy) -> Result<RuleTable, String> {
                 Reason::SourceRouting,
             );
         }
-        // Landlock limits TCP binds to network.bind_tcp; without it, no binds
-        // at all. listen() is included because it binds an unbound socket.
-        if p.landlock.abi == LandlockAbi::Off {
-            for nr in [libc::SYS_bind, libc::SYS_listen] {
-                t.add(nr, vec![], Reason::BindWithoutLandlock);
-            }
-        }
     }
 
     // ioctl(2): no injecting keystrokes into a terminal outside the sandbox.
@@ -431,8 +439,15 @@ pub fn build_table(p: &Policy) -> Result<RuleTable, String> {
     );
 
     if egress {
-        // Last, so that an explicit deny of connect wins in `evaluate`.
-        t.add(libc::SYS_connect, vec![], Reason::EgressConnect);
+        // Last, so that an explicit deny of connect, bind or listen wins in `evaluate`.
+        t.add(libc::SYS_connect, vec![], Reason::Egress(NetCall::Connect));
+        // With Landlock, the kernel limits TCP binds to network.bind_tcp.
+        // Without it, sbx carries out every bind and listen itself (listen
+        // can bind an unbound socket to the wildcard address).
+        if p.landlock.abi == LandlockAbi::Off {
+            t.add(libc::SYS_bind, vec![], Reason::Egress(NetCall::Bind));
+            t.add(libc::SYS_listen, vec![], Reason::Egress(NetCall::Listen));
+        }
     }
     Ok(t)
 }
@@ -567,10 +582,12 @@ pub fn build(p: &Policy) -> Result<Programs, String> {
         format!("{:?}", p.seccomp.notify).to_lowercase(),
         format!("{:?}", p.seccomp.on_violation).to_lowercase(),
         fams.join(", "),
-        if p.network.mode == NetMode::Egress {
-            ", connect() filtered by the egress allow-list"
-        } else {
-            ""
+        match (p.network.mode, p.landlock.abi) {
+            (NetMode::Egress, LandlockAbi::Off) => {
+                ", connect() filtered by the egress allow-list, bind, listen and UNIX connect carried out by sbx"
+            }
+            (NetMode::Egress, LandlockAbi::V(_)) => ", connect() filtered by the egress allow-list",
+            _ => "",
         }
     );
     Ok(Programs {
@@ -963,10 +980,10 @@ pub mod tests {
     fn bind_and_listen_without_landlock() {
         let args = [3, 0, 16, 0, 0, 0];
         let off = without_landlock(policy("egress", "\"unix\", \"inet\"", true));
-        for nr in [libc::SYS_bind, libc::SYS_listen] {
+        for (nr, call) in [(libc::SYS_bind, NetCall::Bind), (libc::SYS_listen, NetCall::Listen)] {
             assert_eq!(
                 reason(&off, nr, args),
-                Some(Reason::BindWithoutLandlock),
+                Some(Reason::Egress(call)),
                 "{}",
                 syscall_name(nr)
             );
@@ -975,7 +992,16 @@ pub mod tests {
             let none = without_landlock(policy("none", "\"unix\"", true));
             assert_eq!(reason(&none, nr, args), None, "mode none has no IP sockets to bind");
         }
-        assert_eq!(reason(&off, libc::SYS_connect, args), Some(Reason::EgressConnect));
+        assert_eq!(
+            reason(&off, libc::SYS_connect, args),
+            Some(Reason::Egress(NetCall::Connect))
+        );
+        let mut denied = off.clone();
+        denied.seccomp.deny.push("bind".into());
+        assert!(
+            matches!(reason(&denied, libc::SYS_bind, args), Some(Reason::DenyList { .. })),
+            "an explicit deny of bind wins"
+        );
     }
 
     fn reason(p: &Policy, nr: i64, args: [u64; 6]) -> Option<Reason> {
@@ -998,7 +1024,7 @@ pub mod tests {
         );
         assert_eq!(
             reason(&p, libc::SYS_connect, [3, 0, 16, 0, 0, 0]),
-            Some(Reason::EgressConnect)
+            Some(Reason::Egress(NetCall::Connect))
         );
         assert_eq!(
             reason(&p, libc::SYS_sendto, [3, 0, 1, libc::MSG_FASTOPEN as u64, 1, 16]),

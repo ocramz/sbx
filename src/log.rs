@@ -15,11 +15,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 static QUIET: AtomicBool = AtomicBool::new(false);
+static SILENT: AtomicBool = AtomicBool::new(false);
 static SINK: OnceLock<File> = OnceLock::new();
 static FATAL: OnceLock<String> = OnceLock::new();
 
 pub fn set_quiet(quiet: bool) {
     QUIET.store(quiet, Ordering::Relaxed);
+}
+
+/// Drop every later line of this process, errors included: for a forked
+/// probe whose expected denials are not sbx's own news.
+pub fn silence() {
+    SILENT.store(true, Ordering::Relaxed);
 }
 
 /// Send every later line to `f` instead of stderr.
@@ -44,6 +51,9 @@ pub fn info(msg: impl Display) {
 /// One write per line: the notification, egress and DNS threads log
 /// concurrently, and `eprintln!` may split a line into several writes.
 fn emit(level: &str, msg: impl Display) {
+    if SILENT.load(Ordering::Relaxed) {
+        return;
+    }
     let line = format!("sbx: {level}: {msg}\n");
     let Some(mut f) = SINK.get() else {
         let _ = std::io::stderr().write_all(line.as_bytes());
